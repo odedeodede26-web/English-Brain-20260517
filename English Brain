@@ -1,0 +1,983 @@
+<!DOCTYPE html>
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+
+// ─────────────────────────────────────────────
+// 1. CONFIG & UTILS (超軽量・極限安定化・ハルシネーション完全排除)
+// ─────────────────────────────────────────────
+const apiKey = "AIzaSyCyn4Iqxf0fMpOG9MsFl18lWNjAuNPBaDE"; // Canvas環境で自動提供されます
+
+const LS = {
+  get: (k: string, def: any = null) => { 
+    try { 
+      const v = localStorage.getItem(k); 
+      if (!v) return def;
+      const parsed = JSON.parse(v);
+      return parsed !== null ? parsed : def;
+    } catch { return def; } 
+  },
+  set: (k: string, v: any) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+
+const CACHE: Map<string, { v: any; ts: number }> = new Map();
+
+// 謎の記号（マークダウン、HTMLタグ、不要な引用符等）を極限まで排除し、美しいプレーンテキストを保つ超強力フィルター
+const removeMarkdown = (obj: any): any => {
+  if (typeof obj === 'string') {
+    let cleaned = obj
+      .replace(/[*_#`~]+/g, '') // マークダウン記号の完全削除
+      .replace(/<\/?[^>]+(>|$)/g, '') // HTMLタグの排除
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1') // リンクのテキストのみ抽出
+      .replace(/^"|"$/g, '') // 先頭と末尾の不要なダブルクォーテーションを削除
+      .trim();
+    // UI上に「trivia: ""」や「"trivia":」などが漏れ出るエラーを完全に削除
+    cleaned = cleaned.replace(/^(trivia|overview|"trivia"|"overview")\s*:\s*["']?["']?/i, '').trim();
+    return cleaned;
+  }
+  if (Array.isArray(obj)) return obj.map(removeMarkdown);
+  if (typeof obj === 'object' && obj !== null) {
+    const newObj: any = {};
+    for (const key in obj) newObj[key] = removeMarkdown(obj[key]);
+    return newObj;
+  }
+  return obj;
+};
+
+// おすすめ検索（整理）
+const LAB_SUGGESTIONS = [
+  '米津玄師', 'アメリカ合衆国', 'マイケル・ジャクソン', 'ヤバいよヤバいよ', 
+  'エモい', 'ワンチャン', '草', 'chill', 
+  'ASAP', 'FOMO', 'GOAT', 'Slay'
+];
+
+const CAT_COL: Record<string, { text: string; border: string; bg: string }> = {
+  '標準':       { text:'#38bdf8', border:'rgba(56,189,248,0.3)',  bg:'rgba(56,189,248,0.05)'  },
+  'カジュアル': { text:'#a3e635', border:'rgba(163,230,53,0.3)',  bg:'rgba(163,230,53,0.05)'  },
+  '強調':       { text:'#fb923c', border:'rgba(251,146,60,0.3)',  bg:'rgba(251,146,60,0.05)'  },
+  '共感':       { text:'#f472b6', border:'rgba(244,114,182,0.3)', bg:'rgba(244,114,182,0.05)' },
+  '若者言葉':   { text:'#60a5fa', border:'rgba(96,165,250,0.3)',  bg:'rgba(96,165,250,0.05)'  },
+  'スラング':   { text:'#c084fc', border:'rgba(192,132,252,0.3)', bg:'rgba(192,132,252,0.05)' },
+  '比喩':       { text:'#14b8a6', border:'rgba(20,184,166,0.3)',  bg:'rgba(20,184,166,0.05)'  },
+  '直喩':       { text:'#06b6d4', border:'rgba(6,182,212,0.3)',   bg:'rgba(6,182,212,0.05)'   },
+  '隠喩':       { text:'#8b5cf6', border:'rgba(139,92,246,0.3)',  bg:'rgba(139,92,246,0.05)'  },
+  '擬人法':     { text:'#d946ef', border:'rgba(217,70,239,0.3)',  bg:'rgba(217,70,239,0.05)'  },
+  '肯定':       { text:'#10b981', border:'rgba(16,185,129,0.3)',  bg:'rgba(16,185,129,0.05)'  },
+  '同意':       { text:'#3b82f6', border:'rgba(59,130,246,0.3)',  bg:'rgba(59,130,246,0.05)'  },
+  '皮肉':       { text:'#6366f1', border:'rgba(99,102,241,0.3)',  bg:'rgba(99,102,241,0.05)'  },
+  '愛称':       { text:'#fca5a5', border:'rgba(252,165,165,0.3)', bg:'rgba(252,165,165,0.05)' },
+  '専門用語':   { text:'#cbd5e1', border:'rgba(203,213,225,0.3)', bg:'rgba(203,213,225,0.05)' },
+  'ネットミーム': { text:'#e879f9', border:'rgba(232,121,249,0.3)', bg:'rgba(232,121,249,0.05)' },
+};
+
+const getCategoryColor = (cat: string | undefined | null) => {
+  const safeCat = cat || '標準';
+  if (CAT_COL[safeCat]) return CAT_COL[safeCat];
+  const dynamicColors = [
+    { text:'#fcd34d', border:'rgba(253,211,77,0.3)', bg:'rgba(253,211,77,0.05)' },
+    { text:'#86efac', border:'rgba(134,239,172,0.3)', bg:'rgba(134,239,172,0.05)' },
+    { text:'#93c5fd', border:'rgba(147,197,253,0.3)', bg:'rgba(147,197,253,0.05)' },
+    { text:'#d8b4fe', border:'rgba(216,180,254,0.3)', bg:'rgba(216,180,254,0.05)' },
+    { text:'#f9a8d4', border:'rgba(249,168,212,0.3)', bg:'rgba(249,168,212,0.05)' },
+  ];
+  let hash = 0;
+  for (let i = 0; i < safeCat.length; i++) hash = safeCat.charCodeAt(i) + ((hash << 5) - hash);
+  return dynamicColors[Math.abs(hash) % dynamicColors.length];
+};
+
+const PERSONAS: Record<string, { id:string; name:string; role:string; avatar:string; prompt:string }> = {
+  luka:  { id:'luka',  name:'Luka', role:'友達', avatar:'🧢', prompt:'You are Luka, a friendly native English speaker. You speak to the user as a close friend. Use natural, casual, everyday slang and idioms. Keep replies concise and NO markdown.' },
+  davis: { id:'davis', name:'Davis', role:'先生', avatar:'👨🏽‍🏫', prompt:'You are Davis, a professional English teacher. You speak in standard, perfect English. Correct the user gently if they make mistakes, and introduce useful vocabulary. NO markdown.' },
+};
+
+// ─────────────────────────────────────────────
+// 2. STYLES & ANIMATIONS (極上のダークトーン)
+// ─────────────────────────────────────────────
+const globalStyles = `
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Montserrat:wght@700;800;900&display=swap');
+
+:root {
+  --eb-primary: #d97706; 
+  --eb-sub: #94a3b8;
+  --eb-bg: #0b0d12;      
+  --eb-panel: rgba(20, 22, 28, 0.6); 
+}
+* { box-sizing: border-box; }
+body, html {
+  margin: 0; padding: 0; width: 100%; height: 100%;
+  background-color: var(--eb-bg) !important; color: #f8fafc;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
+  overflow: hidden; -webkit-font-smoothing: antialiased;
+}
+.eb-wrapper { position: fixed; inset: 0; display: flex; flex-direction: column; overflow: hidden; background-color: var(--eb-bg); }
+.eb-spin { animation: eb-spin 1s linear infinite; }
+@keyframes eb-spin { 100% { transform: rotate(360deg); } }
+.eb-slide-down { animation: eb-slide-down 0.3s cubic-bezier(0.16, 1, 0.3, 1); }
+@keyframes eb-slide-down { 0% { opacity: 0; transform: translateY(-8px); } 100% { opacity: 1; transform: translateY(0); } }
+.eb-fade-up { animation: eb-fade-up 0.4s cubic-bezier(0.16, 1, 0.3, 1) backwards; }
+@keyframes eb-fade-up { 0% { opacity: 0; transform: translateY(10px); } 100% { opacity: 1; transform: translateY(0); } }
+.eb-pop-in { animation: eb-pop-in 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275) backwards; }
+@keyframes eb-pop-in { 0% { opacity: 0; transform: scale(0.97); } 100% { opacity: 1; transform: scale(1); } }
+
+.eb-glass { background: var(--eb-panel); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; }
+
+.eb-input-wrapper {
+  background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); 
+  border-radius: 8px; transition: all 0.3s ease; display: flex; align-items: center; padding: 10px 14px; position: relative; z-index: 20;
+}
+.eb-input-wrapper:focus-within { border-color: rgba(217, 119, 6, 0.4); background: rgba(0, 0, 0, 0.4); box-shadow: 0 0 15px rgba(217, 119, 6, 0.1); }
+.eb-input-wrapper input { color: #f8fafc; font-size: 16px !important; outline: none; background: transparent; border: none; width: 100%; margin: 0 10px; font-family: inherit; }
+.eb-input-wrapper input::placeholder { color: rgba(255,255,255,0.3); }
+
+.eb-scroll-area { overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; scrollbar-width: none; flex: 1; min-height: 0; scroll-behavior: smooth; }
+.eb-scroll-area::-webkit-scrollbar { display: none; }
+
+@keyframes firefly-float { 0% { transform: translateY(0) translateX(0); } 100% { transform: translateY(-110vh) translateX(40px); } }
+@keyframes firefly-flash { 0%, 100% { opacity: 0; } 50% { opacity: 0.35; } }
+.eb-firefly { position: absolute; width: 3px; height: 3px; border-radius: 50%; background: #fcd34d; box-shadow: 0 0 8px 2px rgba(252, 211, 77, 0.6); pointer-events: none; }
+
+.eb-splash-btn {
+  background: transparent; color: #f8fafc; border: 1px solid rgba(255,255,255,0.2);
+  padding: 12px 32px; border-radius: 6px; font-size: 15px; font-weight: 500; letter-spacing: 0.05em;
+  cursor: pointer; transition: all 0.3s;
+}
+.eb-splash-btn:active { transform: scale(0.95); background: rgba(255,255,255,0.05); }
+
+/* もっと表示などをシンプルにするベース */
+.eb-btn-simple {
+  background: transparent; color: var(--eb-sub); border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px; font-weight: 500; font-size: 13px; cursor: pointer;
+  transition: all 0.2s ease; display: flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 12px 16px; width: 100%; margin-top: 16px;
+}
+.eb-btn-simple:hover { background: rgba(255, 255, 255, 0.03); color: #f8fafc; border-color: rgba(255, 255, 255, 0.2); }
+.eb-btn-simple:active { transform: scale(0.98); }
+
+.chat-action-link {
+  background: transparent; border: none; color: var(--eb-sub); font-size: 12px; font-weight: 500;
+  padding: 4px 8px; cursor: pointer; display: flex; align-items: center; gap: 4px; transition: all 0.2s; font-family: inherit;
+}
+.chat-action-link:hover:not(:disabled) { color: #f8fafc; }
+.chat-action-link:active:not(:disabled) { transform: scale(0.95); }
+.chat-action-link:disabled { opacity: 0.6; cursor: default; }
+
+.font-en { font-family: 'Inter', sans-serif; font-weight: 600; letter-spacing: -0.01em; }
+.font-title { font-family: 'Montserrat', sans-serif; font-weight: 900; }
+
+.splash-glow {
+  text-shadow: 
+    0 0 10px rgba(217, 119, 6, 1),
+    0 0 20px rgba(217, 119, 6, 0.8),
+    0 0 35px rgba(217, 119, 6, 0.5),
+    2px 2px 5px rgba(0,0,0,0.8);
+}
+.brain-glow {
+  box-shadow: 
+    0 0 20px rgba(217, 119, 6, 0.9),
+    0 0 40px rgba(217, 119, 6, 0.5),
+    0 0 60px rgba(217, 119, 6, 0.3);
+}
+`;
+
+// ─────────────────────────────────────────────
+// 3. ICONS
+// ─────────────────────────────────────────────
+function IconBase({ d, size = 24, style, className, onClick, fill="none", stroke="currentColor" }: any) {
+  return <svg onClick={onClick} width={size} height={size} viewBox="0 0 24 24" fill={fill} stroke={stroke} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={style} className={className}>{d}</svg>;
+}
+function IconSearch(p: any) { return <IconBase {...p} d={<><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></>} />; }
+function IconChat(p: any) { return <IconBase {...p} d={<><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></>} />; }
+function IconBrain(p: any) { return <IconBase {...p} d={<><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></>} />; }
+function IconLoader(p: any) { return <IconBase {...p} className={`eb-spin ${p.className||''}`} d={<><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="7.76" y2="7.76"/><line x1="16.24" y1="16.24" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></>} />; }
+function IconArrowDown(p: any) { return <IconBase {...p} d={<><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></>} />; }
+function IconArrowUp(p: any) { return <IconBase {...p} d={<><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></>} />; }
+function IconVolume(p: any) { return <IconBase {...p} d={<><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></>} />; }
+function IconCamera(p: any) { return <IconBase {...p} d={<><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></>} />; }
+function IconPlay(p: any) { return <IconBase {...p} fill="currentColor" stroke="none" d={<><polygon points="5 3 19 12 5 21 5 3"/></>} />; }
+function IconX(p: any) { return <IconBase {...p} d={<><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></>} />; }
+function IconBookOpen(p: any) { return <IconBase {...p} d={<><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></>} />; }
+function IconSend(p: any) { return <IconBase {...p} d={<><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></>} />; }
+function IconInfo(p: any) { return <IconBase {...p} d={<><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></>} />; }
+
+// ─────────────────────────────────────────────
+// 4. SHARED UI & ERROR BOUNDARY & FIREFLIES
+// ─────────────────────────────────────────────
+let _globalToast: ((msg: string, type: 'info'|'err'|'ok') => void) | null = null;
+function toast(msg: string, type: 'info'|'err'|'ok' = 'info') { if (_globalToast) _globalToast(msg, type); }
+
+function ToastContainer() {
+  const [toasts, setToasts] = useState<{ id: number; msg: string; type: 'ok' | 'err' | 'info' }[]>([]);
+  useEffect(() => {
+    _globalToast = (msg: string, type: 'info'|'err'|'ok' = 'info') => {
+      const id = Date.now() + Math.random();
+      setToasts(p => [...p, { id, msg, type }]);
+      setTimeout(() => setToasts(p => p.filter(t => t.id !== id)), 4000);
+    };
+    return () => { _globalToast = null; };
+  }, []);
+  const c = { ok: '#22c55e', err: '#ef4444', info: 'var(--eb-primary)' };
+  return (
+    <div style={{ position:'fixed',top:'calc(env(safe-area-inset-top,0px) + 16px)',left:'50%',transform:'translateX(-50%)',zIndex:9999,display:'flex',flexDirection:'column',gap:8,alignItems:'center',pointerEvents:'none',width:'88%',maxWidth:380 }}>
+      {toasts.map(t => (
+        <div key={t.id} className="eb-slide-down" style={{ background:'rgba(15, 23, 42, 0.97)',border:`1px solid ${c[t.type]}55`,borderRadius:8,padding:'10px 16px',color:'#f8fafc',fontSize:12,fontWeight:600,boxShadow:`0 4px 24px ${c[t.type]}33`,display:'flex',alignItems:'center',gap:8 }}>
+          <span style={{ width:6,height:6,borderRadius:'50%',background:c[t.type],flexShrink:0,display:'block' }}/>{t.msg}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+class ErrorBoundary extends React.Component<{children: React.ReactNode}, {hasError: boolean, error: Error | null}> {
+  constructor(props: {children: React.ReactNode}) { super(props); this.state = { hasError: false, error: null }; }
+  static getDerivedStateFromError(error: Error) { return { hasError: true, error }; }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div style={{ padding: 30, color: '#f87171', background: 'var(--eb-bg)', minHeight: '100vh', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', textAlign: 'center' }}>
+          <div className="brain-glow" style={{ width: 60, height: 60, borderRadius: '50%', background: 'var(--eb-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 20 }}>
+            <IconBrain size={30} style={{ color: '#f8fafc' }} />
+          </div>
+          <h2 className="font-title splash-glow" style={{ margin: '0 0 10px 0', fontSize: 24, color: '#f8fafc' }}>SYSTEM ERROR</h2>
+          <p style={{ color: '#94a3b8', fontSize: 13 }}>予期せぬ問題が発生しました。再度お試しください。</p>
+          <pre style={{ fontSize: 10, color: 'rgba(255,255,255,0.5)', maxWidth: '100%', overflow: 'auto', textAlign: 'left', marginTop: 10, padding: 8, background: 'rgba(0,0,0,0.3)', borderRadius: 8 }}>{this.state.error?.toString()}</pre>
+          <button onClick={() => { localStorage.clear(); window.location.reload(); }} style={{ marginTop: 30, padding: '12px 24px', background: 'var(--eb-primary)', color: 'white', border: 'none', borderRadius: 8, fontWeight: 'bold', cursor: 'pointer', boxShadow: '0 4px 15px rgba(217, 119, 6, 0.4)' }}>データを初期化して再起動</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function Fireflies() {
+  const flies = useMemo(() => Array.from({ length: 30 }).map((_, i) => ({
+    id: i, left: `${Math.random() * 100}%`, animDuration: `${15 + Math.random() * 25}s`, animDelay: `-${Math.random() * 25}s`, flashDuration: `${3 + Math.random() * 5}s`, flashDelay: `-${Math.random() * 5}s`, size: `${1.5 + Math.random() * 2.5}px`
+  })), []);
+  return (
+    <div style={{ position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none', zIndex: 0 }}>
+      {flies.map(f => <div key={f.id} className="eb-firefly" style={{ left: f.left, bottom: '-20px', width: f.size, height: f.size, animation: `firefly-float ${f.animDuration} linear ${f.animDelay} infinite, firefly-flash ${f.flashDuration} ease-in-out ${f.flashDelay} infinite alternate` }} />)}
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
+// 5. ENGINES (AUDIO & AI)
+// ─────────────────────────────────────────────
+class AudioEngine {
+  ctx: AudioContext | null = null; master: GainNode | null = null;
+  init() {
+    if (this.ctx) return;
+    try { this.ctx = new (window.AudioContext || (window as any).webkitAudioContext)(); this.master = this.ctx.createGain(); this.master.connect(this.ctx.destination); this.master.gain.value = 0.05; } catch {}
+  }
+  sfx(type: 'tap'|'send'|'receive'|'pop'|'success') {
+    if (!this.ctx) return;
+    try {
+      if (this.ctx.state === 'suspended') this.ctx.resume();
+      const t = this.ctx.currentTime;
+      const playTone = (freqs: number | {f:number, t:number}[], wtype: OscillatorType, dur: number, vol: number = 0.03) => {
+        const o = this.ctx!.createOscillator(); const g = this.ctx!.createGain();
+        o.type = wtype; o.connect(g); g.connect(this.master!);
+        if (Array.isArray(freqs)) { freqs.forEach(f => o.frequency.setValueAtTime(f.f, t + f.t)); } 
+        else { o.frequency.setValueAtTime(freqs, t); }
+        g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + 0.02); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        o.start(t); o.stop(t + dur); setTimeout(() => { try{o.disconnect(); g.disconnect();}catch{} }, dur * 1000 + 100);
+      };
+      
+      if (type === 'tap') playTone(800, 'sine', 0.05, 0.02);
+      if (type === 'send') playTone([{f:400, t:0}, {f:600, t:0.05}], 'sine', 0.15, 0.02);
+      if (type === 'receive') playTone([{f:600, t:0}, {f:800, t:0.05}], 'sine', 0.15, 0.02);
+      if (type === 'pop') playTone(600, 'sine', 0.08, 0.02);
+      if (type === 'success') playTone([{f:1046.5, t:0}, {f:1318.5, t:0.08}], 'sine', 0.3, 0.03);
+    } catch {}
+  }
+}
+const audio = new AudioEngine();
+
+function AudioPlayer({ text }: { text: string }) {
+  const [rate, setRate] = useState<number>(1.0);
+  const rates = [0.5, 0.8, 1.0, 1.2, 1.5];
+  
+  const play = () => {
+    audio.sfx('tap');
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      setTimeout(() => {
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = 'en-US'; 
+        u.rate = rate;
+        window.speechSynthesis.speak(u);
+      }, 50);
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8, marginBottom: 8 }}>
+      <div style={{ display: 'flex', alignItems: 'center', background: 'rgba(255,255,255,0.03)', padding: '2px 4px', borderRadius: 8, border: '1px solid rgba(255,255,255,0.08)' }}>
+        {rates.map(r => {
+          const isActive = rate === r;
+          return (
+            <button 
+              key={r} onClick={() => { audio.sfx('tap'); setRate(r); }}
+              style={{ 
+                background: isActive ? 'var(--eb-primary)' : 'transparent', color: isActive ? '#f8fafc' : 'var(--eb-sub)',
+                border: 'none', borderRadius: 6, width: 28, height: 24, fontSize: 11, fontWeight: '600', cursor: 'pointer',
+                transition: 'all 0.2s ease', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0
+              }}>
+              {r === 1.0 ? '1' : r}
+            </button>
+          );
+        })}
+      </div>
+      <button onClick={play} style={{ background:'var(--eb-primary)', border:'none', color:'white', cursor:'pointer', width: 28, height: 28, borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'transform 0.2s' }} onMouseDown={e => e.currentTarget.style.transform = 'scale(0.9)'} onMouseUp={e => e.currentTarget.style.transform = 'scale(1)'}>
+        <IconVolume size={14} />
+      </button>
+    </div>
+  );
+}
+
+function MoreDetailsAccordion({ word, overview, trivia, isImageResult }: { word: string, overview: string, trivia: string, isImageResult: boolean }) {
+  const [open, setOpen] = useState(false);
+  if (!overview && !trivia) return null;
+  
+  // 画像翻訳の時は、豆知識欄を強制的に非表示にする
+  const showTrivia = !isImageResult && trivia && trivia.trim() !== "" && trivia.trim() !== '""';
+
+  return (
+    <div style={{ marginTop: 12, marginBottom: 8 }}>
+      <button 
+        onClick={() => { audio.sfx('tap'); setOpen(!open); }}
+        style={{ width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 6, background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.08)', color: '#e2e8f0', padding: '12px 16px', borderRadius: 8, cursor: 'pointer', transition: 'all 0.2s' }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <IconBookOpen size={14} style={{ color: 'var(--eb-primary)' }} />
+          <span style={{ fontSize: 13, fontWeight: '500' }}>「{word}」についてもっと詳しく</span>
+        </div>
+        <IconArrowDown size={14} style={{ transform: open ? 'rotate(180deg)' : 'none', transition: 'transform 0.3s', color: 'var(--eb-sub)' }} />
+      </button>
+      
+      {open && (
+        <div className="eb-slide-down" style={{ marginTop: 8, padding: '16px', background: 'rgba(0,0,0,0.2)', borderRadius: 8, border: '1px solid rgba(255,255,255,0.05)' }}>
+          {overview && (
+            <div style={{ marginBottom: showTrivia ? 16 : 0 }}>
+              <h3 style={{ fontSize: 11, color: 'var(--eb-sub)', letterSpacing: '0.05em', margin: '0 0 6px 0', fontWeight: '600' }}>概要・解説</h3>
+              <p style={{ margin: 0, fontSize: 13, lineHeight: 1.6, color: '#f8fafc', whiteSpace: 'pre-wrap' }}>{overview}</p>
+            </div>
+          )}
+          {showTrivia && (
+            <div>
+              <h3 style={{ fontSize: 11, color: 'var(--eb-sub)', letterSpacing: '0.05em', margin: '0 0 6px 0', fontWeight: '600' }}>豆知識・由来</h3>
+              <p style={{ margin: 0, fontSize: 13, lineHeight: 1.6, color: '#cbd5e1', whiteSpace: 'pre-wrap' }}>{trivia}</p>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface TranslationItem { 
+  category: string; phrase: string; phonetic_kana: string; native_level: string; 
+  meaning: string; nuance: string; example_en: string; example_ja: string; target_audience: string; 
+}
+interface SearchResultData {
+  word: string; did_you_mean: string[]; overview: string; trivia: string;
+  translations: TranslationItem[];
+  isImageResult?: boolean;
+}
+
+const SEARCH_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    word: { type: "STRING" },
+    did_you_mean: { type: "ARRAY", description: "Format strictly as '[属性/ジャンル]の[名前/単語]' to differentiate homonyms or identical names.", items: { type: "STRING" } },
+    overview: { type: "STRING", description: "自然で客観的な説明。誇張表現は禁止。マークダウン記号(**, *, #等)は一切使用しないでください。" },
+    trivia: { type: "STRING", description: "語源や豆知識。学習に特化した内容。マークダウン記号は一切使用しないでください。画像翻訳時は必ず空文字にすること。" },
+    translations: {
+      type: "ARRAY",
+      description: "カジュアル, 標準, 若者言葉, スラング等の表現技法。該当がない場合はAIが自動で命名。",
+      items: {
+        type: "OBJECT",
+        properties: {
+          category: { type: "STRING", description: "表現技法名。既存にない場合はAIが自動で新しい名前を命名。" },
+          phrase: { type: "STRING" },
+          phonetic_kana: { type: "STRING", description: "限界までリアルなネイティブ発音をカタカナで表記。小文字(ァィゥェォ)や長音符(ー)、促音(ッ)を多用し、リエゾンやフラップT(tがラ行になる等)を完全に再現すること。" },
+          native_level: { type: "STRING", description: "0%から100%の数値 (例: 100%)" },
+          meaning: { type: "STRING", description: "簡潔な日本語の直訳" },
+          nuance: { type: "STRING", description: "言葉の温度感を自然に解説。マークダウン不要。" },
+          example_en: { type: "STRING", description: "自然な英語の例文。AIによるドラマチックな誇張は避けること。" },
+          example_ja: { type: "STRING", description: "例文の自然な日本語訳" },
+          target_audience: { type: "STRING", description: "誰に対して、またはどんな場面で使うべきか" }
+        },
+        required: ["category", "phrase", "phonetic_kana", "native_level", "meaning", "nuance", "example_en", "example_ja", "target_audience"]
+      }
+    }
+  },
+  required: ["word", "overview", "trivia", "translations"]
+};
+
+class GeminiAPI {
+  static async generate(prompt: string, isSearch: boolean = false, base64Image?: string): Promise<any> {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+    let parts: any[] = [{ text: prompt }];
+    if (base64Image) parts.push({ inlineData: { mimeType: "image/jpeg", data: base64Image.split(',')[1] } });
+    
+    let payload: any = { contents: [{ parts }] };
+
+    if (isSearch && !base64Image) {
+      payload.systemInstruction = {
+        parts: [{ text: `You are the absolute ULTIMATE 'English Brain' Search Engine, Fact-Checker, and AI Overview system, surpassing Google itself. The current date is May 2026. You MUST leverage real-time Google Search, Wikipedia, Official Websites (e.g., B.LEAGUE, NBA), X, TikTok, Instagram, and Reddit to provide the most precise learning engine in the world.
+CRITICAL INSTRUCTIONS:
+1. ABSOLUTE ZERO HALLUCINATION & STRICT IDENTITY ISOLATION: When searching for individuals (e.g., '阿部真冴橙', 'Luka Doncic'), places, or buildings, YOU MUST rely STRICTLY on real-time web search (Google Search Tool) to verify official data. NEVER hallucinate, guess, or exaggerate. Provide 100% verified facts as of May 2026. NEVER mix up the biographies, achievements, birthdates, or attributes of different people with the same name. Treat each entity as a completely isolated concept. If verified info is scarce, state honestly that information is limited.
+2. OVERVIEW MUST BE OBJECTIVE AND DETAILED: Provide explanations naturally in Japanese. Present information neutrally and objectively without any exaggeration or dramatic phrasing. ABSOLUTELY NO MARKDOWN symbols like **, *, #, or \`. USE PLAIN TEXT ONLY. Do not write JSON keys inside the values.
+3. EXHAUSTIVE NUANCE EXTRACTION: Search deeply based on techniques (カジュアル, 標準, 強調, 共感, 若者言葉, スラング, 比喩, 直喩, 隠喩, 擬人法, 肯定, 同意, 皮肉, ネットミーム etc.). YOU MUST extract and display ALL multiple meanings for each nuance without censorship. Provide AS MANY items as logically verified.
+4. PHONETIC KANA MUST BE EXTREME NATIVE PRECISION: Extensively use small kana (ァ, ィ, ゥ, ェ, ォ, ャ, ュ, ョ, ッ) and hyphens (ー) to replicate linking, flap T, and reduced vowels exactly as a native speaker sounds (e.g., 'water' -> ウォーダァ, 'what are you' -> ワラヤ).
+5. 'did_you_mean' MUST format as '[属性/ジャンル]の[名前]' to clearly distinguish homonyms.
+6. Return STRICTLY valid JSON matching the schema.` }]
+      };
+      payload.tools = [{ google_search: {} }];
+      // 事実に基づく厳格な出力を担保しつつ、多様なニュアンスを生成するために温度を0.15に設定
+      payload.generationConfig = { responseMimeType: "application/json", responseSchema: SEARCH_SCHEMA, temperature: 0.15 };
+    } else if (base64Image) {
+       payload.systemInstruction = { parts: [{ text: `You are the ultimate AI learning assistant. Analyze the image using advanced AI vision capabilities. Provide a highly accurate, natural, and EXTREMELY DETAILED Japanese translation focused on deep learning. Deeply explain the grammar, context, cultural background, and nuances comprehensively in an overwhelming amount of detail. YOU MUST OUTPUT EVERYTHING IN JAPANESE. USE PLAIN TEXT ONLY. ABSOLUTELY NO MARKDOWN symbols like ** or *. DO NOT output any trivia or origin (豆知識や由来) section. Ensure the JSON 'trivia' field is strictly an empty string (""). Do not hallucinate text that is not in the image. Do not mix unrelated concepts.` }] };
+      payload.generationConfig = { temperature: 0.2 };
+    } else {
+      payload.systemInstruction = { parts: [{ text: `Reply concisely and naturally. Follow the requested language in the prompt. USE PLAIN TEXT ONLY. NO markdown symbols like ** or *. Keep it clean.` }] };
+      payload.generationConfig = { temperature: 0.85 };
+    }
+
+    const maxRetries = 3;
+    for (let i = 0; i < maxRetries; i++) {
+      try {
+        const res = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        if (!res.ok) throw new Error(`API Error ${res.status}`);
+        const data = await res.json();
+        const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!text) throw new Error("Empty response");
+        
+        if (isSearch && !base64Image) {
+          try { 
+            let jsonStr = text;
+            const match = text.match(/\{[\s\S]*\}/);
+            if (match) jsonStr = match[0];
+
+            let parsed = JSON.parse(jsonStr); 
+            // 謎の記号を極限まで除菌
+            parsed = removeMarkdown(parsed); 
+            if (parsed.categories && !parsed.translations) {
+               parsed.translations = [];
+               if (Array.isArray(parsed.categories)) {
+                 parsed.categories.forEach((cat: any) => {
+                   if(Array.isArray(cat.items)) {
+                     cat.items.forEach((item: any) => {
+                       parsed.translations.push({
+                         category: cat.name, phrase: item.text || parsed.word,
+                         phonetic_kana: item.phonetic_kana || parsed.phonetic_kana || "",
+                         native_level: item.native_level || "80%", meaning: item.meaning || "", nuance: item.nuance || "",
+                         example_en: item.example_en || "", example_ja: item.example_ja || "", target_audience: item.target_audience || ""
+                       });
+                     });
+                   }
+                 });
+               }
+            }
+            return parsed;
+          } catch { 
+            const m = text.match(/\{[\s\S]*\}/); if (m) return removeMarkdown(JSON.parse(m[0])); throw new Error("Parse failed"); 
+          }
+        }
+        return removeMarkdown(text);
+      } catch (err: any) {
+        if (i === maxRetries - 1) throw err;
+        await new Promise(r => setTimeout(r, 1000 * Math.pow(2, i)));
+      }
+    }
+  }
+}
+
+// ─────────────────────────────────────────────
+// 6. COMPONENTS
+// ─────────────────────────────────────────────
+
+function LabTab() {
+  const [query, setQuery] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [isImageTranslating, setIsImageTranslating] = useState(false);
+  const [results, setResults] = useState<SearchResultData[]>([]);
+  const [searchDepth, setSearchDepth] = useState(1);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleSearch = async (q: string, depth: number = 1) => {
+    if (loading || isImageTranslating) return; 
+    const term = q.trim(); if (!term) return;
+    audio.sfx('tap'); setQuery(term); setLoading(true); 
+    
+    // 重複を排除するために、すでに取得済みのフレーズリストを作成
+    let existingPhrases: string[] = [];
+    if (depth === 1) { 
+      setResults([]); 
+      setSearchDepth(1); 
+    } else {
+      if (results.length > 0 && results[0].translations) {
+        existingPhrases = results[0].translations.map(t => t.phrase);
+      }
+    }
+
+    try {
+      let prompt = "";
+      if (depth === 1) {
+        prompt = `Analyze this word/entity accurately using real-time web search to prevent hallucination. Ensure you have the absolute latest facts as of May 2026. DO NOT mix up information of different entities with the same name. Ignore unverified namesakes. Provide 100% verified facts only: "${term}"`;
+      } else {
+        const recentPhrases = existingPhrases.slice(-15);
+        prompt = `Deepen the analysis for "${term}". Provide completely NEW categories, obscure slang, deep internet lore, and nuances not covered before. Provide AS MANY translations and nuances as possible in a single response. Extract ALL possible multiple meanings for each nuance without censorship. Search Depth Level: ${depth}/8.`;
+        if (recentPhrases.length > 0) {
+          prompt += `\nCRITICAL: DO NOT output any of the following English phrases: ${JSON.stringify(recentPhrases)}. Provide ONLY NEW phrases. If no new phrases exist, return an empty array for 'translations', but ALWAYS maintain the exact JSON schema.`;
+        }
+      }
+      
+      const data = await GeminiAPI.generate(prompt, true);
+      
+      setResults(prev => {
+        if (depth === 1 || prev.length === 0) return [data];
+        const newRes = { ...prev[0] };
+        newRes.translations = [...(newRes.translations || []), ...(data.translations || [])];
+        return [newRes];
+      });
+      setSearchDepth(depth);
+      audio.sfx('success');
+    } catch (err: any) { toast('検索エラーが発生しました', 'err'); } finally { setLoading(false); }
+  };
+
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (loading || isImageTranslating) return;
+    const file = e.target.files?.[0]; if (!file) return;
+    audio.sfx('tap'); setIsImageTranslating(true); setResults([]); 
+    
+    // カメラ絵文字を排除し、テキストのみをセット
+    setQuery('画像翻訳結果'); 
+    
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = async () => {
+          try {
+            const base64 = reader.result as string;
+            // 日本語出力を強調し、非常に詳しい解説を求める
+            const resText = await GeminiAPI.generate("画像内の英語を読み取り、まずは自然な【日本語訳】を提示してください。その後、そこに含まれる文法、単語の意味、ネイティブが使うシチュエーション、文化的背景などを、英語学習者に向けて非常に詳しく、圧倒的な情報量（長文）で客観的に解説してください。出力はすべて必ず【日本語】で行うこと。ただし『豆知識』や『由来』などのセクションは絶対に出力しないでください。プレーンテキストのみを使用し、マークダウン記号（**や#など）や特殊記号は一切使わないでください。", false, base64);
+            const imgResult: SearchResultData = { 
+              word: "画像翻訳結果", 
+              did_you_mean: [], 
+              overview: resText, 
+              trivia: "", 
+              translations: [],
+              isImageResult: true
+            };
+            setResults([imgResult]); audio.sfx('success');
+            resolve();
+          } catch(err) { reject(err); }
+        };
+        reader.onerror = () => reject(new Error("File read error"));
+        reader.readAsDataURL(file);
+      });
+    } catch (err) { toast('画像読み込みエラー', 'err'); } finally { setIsImageTranslating(false); }
+  };
+
+  // バツボタンは常に最前面。クエリが存在するか、結果があれば確実に表示する
+  const showClearBtn = (query.trim() !== '' || results.length > 0) && !loading && !isImageTranslating;
+
+  return (
+    <div style={{ height: '100%', display: 'flex', flexDirection: 'column', paddingTop: 80, paddingLeft: 16, paddingRight: 16 }}>
+      
+      <div style={{ position: 'relative', zIndex: 10, marginBottom: 16 }}>
+        <div className="eb-input-wrapper">
+          <input type="file" accept="image/*" ref={fileInputRef} onChange={handleImageUpload} style={{ display: 'none' }} />
+          <button onClick={() => { audio.sfx('tap'); fileInputRef.current?.click(); }} disabled={loading || isImageTranslating} style={{ background:'transparent', border:'none', color:'var(--eb-sub)', padding: 4, cursor: loading || isImageTranslating ? 'default' : 'pointer' }}><IconCamera size={20} /></button>
+          
+          <input type="text" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => e.key === 'Enter' && !loading && !isImageTranslating && !(results.length > 0 && results[0].isImageResult) && handleSearch(query, 1)} placeholder="English Brainで検索" disabled={loading || isImageTranslating || (results.length > 0 && results[0].isImageResult)} />
+          
+          {/* 確実なバツボタンの表示。zIndexを高くしてタップを保証 */}
+          {showClearBtn && (
+            <button onClick={() => { setQuery(''); setResults([]); setSearchDepth(1); audio.sfx('tap'); }} style={{ background:'transparent', border:'none', color:'var(--eb-sub)', padding: 4, marginRight: 4, cursor: 'pointer', position: 'relative', zIndex: 30 }}>
+              <IconX size={16} />
+            </button>
+          )}
+          
+          <button onClick={() => handleSearch(query, 1)} disabled={!query.trim() || loading || isImageTranslating || (results.length > 0 && results[0].isImageResult)} style={{ background:'transparent', border:'none', color: query.trim() && !loading && !isImageTranslating && !(results.length > 0 && results[0].isImageResult) ? 'var(--eb-primary)' : 'rgba(255,255,255,0.2)', padding: 4, cursor: query.trim() && !loading && !isImageTranslating && !(results.length > 0 && results[0].isImageResult) ? 'pointer' : 'default', transition: 'color 0.2s', position: 'relative', zIndex: 20 }}>
+            <IconPlay size={20} />
+          </button>
+        </div>
+      </div>
+
+      <div ref={scrollRef} className="eb-scroll-area" style={{ paddingBottom: 160 }}>
+        
+        {isImageTranslating && (
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '60px 0' }}>
+            <IconLoader size={40} style={{ color: 'var(--eb-primary)' }} />
+            <div style={{ color: 'var(--eb-sub)', fontSize: 13, marginTop: 16, fontWeight: '500' }}>画像翻訳・解析中...</div>
+          </div>
+        )}
+
+        {loading && !isImageTranslating && results.length === 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '60px 0' }}>
+            <IconLoader size={40} style={{ color: 'var(--eb-primary)' }} />
+          </div>
+        )}
+
+        {!loading && !isImageTranslating && results.length === 0 && (
+          <div className="eb-fade-up">
+            <h3 style={{ fontSize: 11, color: 'var(--eb-sub)', marginBottom: 10, marginTop: 8, fontWeight: '600', letterSpacing: '0.05em' }}>おすすめ検索</h3>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 10px', marginBottom: 30 }}>
+              {LAB_SUGGESTIONS.map(s => (
+                <button key={s} onClick={() => handleSearch(s, 1)} style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.08)', color: '#cbd5e1', padding: '6px 12px', borderRadius: 16, fontSize: 12, cursor: 'pointer', transition: 'all 0.2s', whiteSpace: 'nowrap' }} onMouseOver={(e) => e.currentTarget.style.background = 'rgba(255,255,255,0.08)'} onMouseOut={(e) => e.currentTarget.style.background = 'rgba(255,255,255,0.03)'}>{s}</button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {results.length > 0 && (
+          <div style={{ marginBottom: 40 }}>
+            {/* トップレベル情報: 常に1つだけ表示 */}
+            <div className="eb-glass eb-fade-up" style={{ padding: '20px', marginBottom: 16 }}>
+              <h1 className="font-en" style={{ margin: '0 0 6px 0', fontSize: 28, color: '#f8fafc', letterSpacing: '0.01em', wordBreak: 'break-word', lineHeight: 1.2 }}>
+                {results[0].isImageResult ? "画像翻訳結果" : results[0].word}
+              </h1>
+              
+              {results[0].did_you_mean && results[0].did_you_mean.length > 0 && (
+                <div style={{ marginTop: 12, marginBottom: 8 }}>
+                  <div style={{ display: 'flex', gap: '8px 12px', flexWrap: 'wrap', alignItems: 'center' }}>
+                    <span style={{ fontSize: 11, color: 'var(--eb-sub)' }}><IconInfo size={12} style={{marginRight:4, color: '#38bdf8', display: 'inline'}}/>もしかして:</span>
+                    {results[0].did_you_mean.map((dym, i) => (
+                      <span key={`dym-${i}`} onClick={() => handleSearch(dym, 1)} style={{ fontSize: 12, color: 'var(--eb-sub)', textDecoration: 'underline', cursor: 'pointer', transition: 'color 0.2s' }} onMouseOver={e=>e.currentTarget.style.color='#38bdf8'} onMouseOut={e=>e.currentTarget.style.color='var(--eb-sub)'}>{dym}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <MoreDetailsAccordion word={results[0].isImageResult ? "画像翻訳結果" : results[0].word} overview={results[0].overview} trivia={results[0].trivia} isImageResult={results[0].isImageResult || false} />
+            </div>
+            
+            {/* 各翻訳結果 */}
+            {Array.isArray(results[0].translations) && results[0].translations.map((item, i) => {
+              const colorInfo = getCategoryColor(item.category);
+              return (
+                <div key={`trans-${i}`} className="eb-glass eb-fade-up" style={{ padding: '20px', marginBottom: 16, position: 'relative', overflow: 'hidden' }}>
+                  <div style={{ position: 'absolute', top: 0, left: 0, bottom: 0, width: 4, background: colorInfo.text }} />
+
+                  <div style={{ display: 'inline-block', background: colorInfo.bg, color: colorInfo.text, border: `1px solid ${colorInfo.border}`, padding: '4px 10px', borderRadius: 8, fontSize: 11, fontWeight: '600', marginBottom: 12 }}>
+                    {item.category}
+                  </div>
+
+                  <div className="font-en" style={{ fontSize: 24, color: '#f8fafc', wordBreak: 'break-word', marginBottom: 4 }}>{item.phrase}</div>
+                  
+                  <div style={{ fontSize: 10, color: 'var(--eb-sub)', letterSpacing: '0.05em', marginBottom: 2, fontWeight: '600', textTransform: 'uppercase', marginTop: 12 }}>PRONUNCIATION</div>
+                  <div style={{ color: '#fcd34d', fontSize: 15, fontWeight: '700' }}>{item.phonetic_kana}</div>
+                  
+                  <AudioPlayer text={item.phrase} />
+                  
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: 'rgba(255,255,255,0.03)', padding: '6px 12px', borderRadius: 8, marginBottom: 16, border: '1px solid rgba(255,255,255,0.05)' }}>
+                    <span style={{ fontSize: 11, color: 'var(--eb-sub)', fontWeight: '500' }}>ネイティブ度:</span>
+                    <span style={{ fontSize: 14, fontWeight: '700', color: '#84cc16' }}>{item.native_level}</span>
+                  </div>
+
+                  <div style={{ background: 'rgba(255,255,255,0.02)', borderRadius: 8, border: '1px solid rgba(255,255,255,0.04)', overflow: 'hidden', marginBottom: 16 }}>
+                    <div style={{ padding: '12px 14px', borderBottom: '1px solid rgba(255,255,255,0.04)' }}>
+                      <div style={{ fontSize: 10, color: 'var(--eb-primary)', fontWeight: '600', letterSpacing: '0.05em', marginBottom: 4 }}>意味</div>
+                      <div style={{ fontSize: 14, fontWeight: '600', color: '#f8fafc' }}>{item.meaning}</div>
+                    </div>
+                    <div style={{ padding: '12px 14px', borderBottom: '1px solid rgba(255,255,255,0.04)' }}>
+                      <div style={{ fontSize: 10, color: '#38bdf8', fontWeight: '600', letterSpacing: '0.05em', marginBottom: 4 }}>ニュアンス</div>
+                      <p style={{ margin: 0, fontSize: 13, color: '#e2e8f0', lineHeight: 1.6 }}>{item.nuance}</p>
+                    </div>
+                    <div style={{ padding: '10px 14px', background: 'rgba(0,0,0,0.15)' }}>
+                      <div style={{ fontSize: 10, color: '#a3e635', fontWeight: '600', letterSpacing: '0.05em', marginBottom: 4 }}>対象・場面</div>
+                      <p style={{ margin: 0, fontSize: 12, color: '#cbd5e1' }}>{item.target_audience}</p>
+                    </div>
+                  </div>
+
+                  {(item.example_en || item.example_ja) && (
+                    <div>
+                      <div style={{ fontSize: 11, color: 'var(--eb-sub)', fontWeight: '600', letterSpacing: '0.05em', marginBottom: 6 }}>例文</div>
+                      <AudioPlayer text={item.example_en} />
+                      <div style={{ background: 'rgba(0,0,0,0.2)', padding: 12, borderRadius: 8, borderLeft: '3px solid var(--eb-primary)', marginTop: 4 }}>
+                        <div style={{ fontStyle: 'italic', fontSize: 14, color: '#f8fafc', marginBottom: 4 }}>"{item.example_en}"</div>
+                        <div style={{ fontSize: 13, color: 'var(--eb-sub)' }}>{item.example_ja}</div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {loading && !isImageTranslating && results.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '20px 0', marginBottom: 40 }}>
+            <IconLoader size={32} style={{ color: 'var(--eb-primary)' }} />
+            <div style={{ color: 'var(--eb-sub)', fontSize: 12, marginTop: 12, fontWeight: '500' }}>さらに深く検索中...</div>
+          </div>
+        )}
+
+        {/* 画像翻訳結果の時は「もっと検索」「トップに戻る」を両方とも出さない（バツボタンで戻る） */}
+        {!loading && results.length > 0 && !results[0].isImageResult && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '0 10px', marginBottom: 40, position: 'relative', zIndex: 20 }}>
+            {searchDepth < 8 && (
+              <button className="eb-btn-simple" style={{ cursor: 'pointer', position: 'relative', zIndex: 30, background: 'transparent', border: '1px solid rgba(255,255,255,0.15)', color: 'var(--eb-sub)', boxShadow: 'none', textShadow: 'none' }} onClick={(e) => { e.stopPropagation(); handleSearch(results[0].word, searchDepth + 1); }}>
+                もっと検索
+              </button>
+            )}
+            <button className="eb-btn-simple" style={{ cursor: 'pointer', position: 'relative', zIndex: 30, background: 'transparent', border: '1px solid rgba(255,255,255,0.15)', color: 'var(--eb-sub)', boxShadow: 'none', textShadow: 'none' }} onClick={(e) => { e.stopPropagation(); audio.sfx('tap'); if(scrollRef.current) { scrollRef.current.style.scrollBehavior = 'smooth'; scrollRef.current.scrollTop = 0; } }}>
+              <IconArrowUp size={16} /> トップに戻る
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
+// ChatTab: メッセージ機能
+// ─────────────────────────────────────────────
+interface ChatMessage { id: string; role: 'user' | 'model'; text: string; originalText?: string; detail?: string; isTranslating?: boolean; isDetailing?: boolean; }
+
+function ChatTab() {
+  const [pid, setPid] = useState('luka');
+  const persona = PERSONAS[pid];
+  const [msgs, setMsgs] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState('');
+  const [loading, setLoading] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => { 
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.getVoices();
+      window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
+    }
+    const saved = LS.get(`eb_chat_${pid}`, []); 
+    setMsgs(Array.isArray(saved) ? saved : []); 
+  }, [pid]);
+  
+  const scrollToBottom = () => { setTimeout(() => { if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }, 50); };
+  useEffect(() => { scrollToBottom(); }, [msgs, loading]);
+
+  const handleSend = async () => {
+    if (!input.trim() || loading) return;
+    const userText = input.trim(); setInput(''); audio.sfx('send');
+    const isJapanese = /[\u3000-\u303f\u3040-\u309f\u30a0-\u30ff\uff00-\uff9f\u4e00-\u9faf\u3400-\u4dbf]/.test(userText);
+    
+    const tempId = Date.now().toString();
+    const initUserMsg: ChatMessage = { id: tempId, role: 'user', text: userText, isTranslating: isJapanese };
+    setMsgs(prev => {
+      const newArr = [...prev, initUserMsg];
+      LS.set(`eb_chat_${pid}`, newArr);
+      return newArr;
+    });
+    setLoading(true);
+
+    try {
+      let finalSendText = userText;
+
+      if (isJapanese) {
+        const transPrompt = `Translate this Japanese to highly natural, everyday conversational English matching ${persona.name}'s context. ONLY output the English text:\n"${userText}"`;
+        finalSendText = await GeminiAPI.generate(transPrompt, false);
+        setMsgs(prev => {
+          const newArr = prev.map(m => m.id === tempId ? { ...m, text: finalSendText, originalText: userText, isTranslating: false } : m);
+          LS.set(`eb_chat_${pid}`, newArr);
+          return newArr;
+        });
+      }
+
+      const historyMsgs = [...msgs.filter(m => m.id !== tempId), { role: 'user', text: finalSendText }];
+      const historyStr = historyMsgs.slice(-6).map(m => `${m.role === 'user' ? 'User' : persona.name}: ${m.text}`).join('\n');
+      const prompt = `System: ${persona.prompt}\nHistory:\n${historyStr}\nYou MUST reply ONLY in English:\nReply:`;
+      
+      const reply = await GeminiAPI.generate(prompt, false);
+      const newModelMsg: ChatMessage = { id: (Date.now() + 1).toString(), role: 'model', text: reply };
+      
+      setMsgs(prev => {
+        const newArr = [...prev, newModelMsg];
+        LS.set(`eb_chat_${pid}`, newArr);
+        return newArr;
+      });
+      audio.sfx('receive');
+    } catch (err) { toast('通信エラー', 'err'); setMsgs(prev => prev.filter(m => m.id !== tempId)); } finally { setLoading(false); }
+  };
+
+  const handleAction = async (id: string, type: 'detail' | 'translate', text: string, originalText?: string) => {
+    audio.sfx('tap'); 
+    
+    if (type === 'translate' && originalText) {
+      LS.set(`eb_chat_${pid}`, LS.get(`eb_chat_${pid}`, []).map((m: any) => m.id === id ? { ...m, isTranslating: true } : m));
+      setMsgs(prev => prev.some(m => m.id === id) ? prev.map(m => m.id === id ? { ...m, isTranslating: true } : m) : prev);
+
+      setTimeout(() => {
+        LS.set(`eb_chat_${pid}`, LS.get(`eb_chat_${pid}`, []).map((m: any) => m.id === id ? { ...m, detail: `原文: ${originalText}`, isTranslating: false } : m));
+        setMsgs(prev => prev.some(m => m.id === id) ? prev.map(m => m.id === id ? { ...m, detail: `原文: ${originalText}`, isTranslating: false } : m) : prev);
+      }, 500);
+      return;
+    }
+
+    LS.set(`eb_chat_${pid}`, LS.get(`eb_chat_${pid}`, []).map((m: any) => m.id === id ? { ...m, [type === 'translate' ? 'isTranslating' : 'isDetailing']: true, detail: undefined } : m));
+    setMsgs(prev => prev.some(m => m.id === id) ? prev.map(m => m.id === id ? { ...m, [type === 'translate' ? 'isTranslating' : 'isDetailing']: true, detail: undefined } : m) : prev);
+
+    try {
+      const prompt = type === 'translate' 
+        ? `Translate this English text to highly natural conversational Japanese. ONLY output Japanese characters (Kanji, Hiragana, Katakana). DO NOT use Romaji or markdown:\n"${text}"`
+        : `Explain the subtle nuances, grammar, or vocabulary of this text briefly and clearly in Japanese. ONLY output Japanese characters (Kanji, Hiragana, Katakana). DO NOT use Romaji or markdown:\n"${text}"`;
+      const res = await GeminiAPI.generate(prompt, false);
+      
+      LS.set(`eb_chat_${pid}`, LS.get(`eb_chat_${pid}`, []).map((m: any) => m.id === id ? { ...m, detail: res, [type === 'translate' ? 'isTranslating' : 'isDetailing']: false } : m));
+      setMsgs(prev => prev.some(m => m.id === id) ? prev.map(m => m.id === id ? { ...m, detail: res, [type === 'translate' ? 'isTranslating' : 'isDetailing']: false } : m) : prev);
+    } catch (e) { 
+      toast('エラー', 'err'); 
+      LS.set(`eb_chat_${pid}`, LS.get(`eb_chat_${pid}`, []).map((m: any) => m.id === id ? { ...m, [type === 'translate' ? 'isTranslating' : 'isDetailing']: false } : m));
+      setMsgs(prev => prev.some(m => m.id === id) ? prev.map(m => m.id === id ? { ...m, [type === 'translate' ? 'isTranslating' : 'isDetailing']: false } : m) : prev);
+    }
+  };
+
+  const closeDetail = (id: string) => {
+    audio.sfx('tap');
+    LS.set(`eb_chat_${pid}`, LS.get(`eb_chat_${pid}`, []).map((m: any) => m.id === id ? { ...m, detail: undefined } : m));
+    setMsgs(prev => prev.some(m => m.id === id) ? prev.map(m => m.id === id ? { ...m, detail: undefined } : m) : prev);
+  };
+
+  return (
+    <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
+      <div style={{ flexShrink: 0, paddingTop: 80, paddingLeft: 16, paddingRight: 16, paddingBottom: 10, borderBottom: '1px solid rgba(255,255,255,0.05)', zIndex: 10 }}>
+        <div style={{ display: 'flex', gap: 10, overflowX: 'auto', paddingBottom: 5 }} className="eb-no-scrollbar">
+          {Object.values(PERSONAS).map(p => (
+            <button key={p.id} onClick={() => { if(loading) return; audio.sfx('tap'); setPid(p.id); }} disabled={loading} style={{ 
+              display: 'flex', alignItems: 'center', gap: 8, padding: '8px 16px', borderRadius: 20, cursor: loading ? 'default' : 'pointer', transition: 'all 0.2s', position: 'relative',
+              background: pid === p.id ? 'rgba(217, 119, 6, 0.15)' : 'rgba(255,255,255,0.03)', border: `1px solid ${pid === p.id ? 'rgba(217, 119, 6, 0.4)' : 'transparent'}`, color: pid === p.id ? '#f8fafc' : 'var(--eb-sub)', opacity: loading && pid !== p.id ? 0.5 : 1
+            }}>
+              <div style={{ position: 'relative', fontSize: 18 }}>{p.avatar}<div style={{ position: 'absolute', bottom: -2, right: -4, width: 10, height: 10, background: '#84cc16', borderRadius: '50%', border: '2px solid #0b0d12' }} /></div>
+              <span style={{ fontWeight: 600, fontSize: 13 }}>{p.name}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div ref={scrollRef} className="eb-scroll-area" style={{ flex: 1, padding: 16, display: 'flex', flexDirection: 'column', gap: 24, paddingBottom: 20 }}>
+        {msgs.length === 0 && !loading && <div style={{ textAlign: 'center', color: 'var(--eb-sub)', marginTop: 40, fontSize: 13, letterSpacing: '0.05em' }}>{persona.name} とのチャットを開始しましょう</div>}
+        
+        {msgs.map((m) => (
+          <div key={`msg-${m.id}`} className="eb-pop-in" style={{ alignSelf: m.role === 'user' ? 'flex-end' : 'flex-start', maxWidth: '85%', display: 'flex', flexDirection: 'column', alignItems: m.role === 'user' ? 'flex-end' : 'flex-start' }}>
+            
+            <div style={{ display: 'flex', gap: 8, flexDirection: m.role === 'user' ? 'row-reverse' : 'row' }}>
+              {m.role === 'model' && <div style={{ width: 36, height: 36, borderRadius: '50%', background: 'rgba(255,255,255,0.05)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18, flexShrink: 0 }}>{persona.avatar}</div>}
+              
+              <div style={{ background: m.role === 'user' ? 'linear-gradient(135deg, #d97706 0%, #b45309 100%)' : 'rgba(255,255,255,0.06)', color: '#f8fafc', padding: '12px 16px', borderRadius: 16, borderTopRightRadius: m.role === 'user' ? 4 : 16, borderTopLeftRadius: m.role === 'model' ? 4 : 16, fontSize: 14, lineHeight: 1.5, wordBreak: 'break-word', boxShadow: m.role === 'user' ? '0 4px 15px rgba(217,119,6,0.2)' : 'none' }}>
+                {m.isTranslating && m.role === 'user' && !m.originalText ? <div style={{display:'flex', alignItems:'center', gap:6}}><IconLoader size={14}/> 翻訳中...</div> : m.text}
+              </div>
+            </div>
+            
+            {!(m.isTranslating && m.role === 'user' && !m.originalText) && (
+              <div style={{ display: 'flex', gap: 14, marginTop: 6, marginLeft: m.role === 'model' ? 44 : 0, marginRight: m.role === 'user' ? 8 : 0 }}>
+                <button onClick={() => { 
+                  audio.sfx('tap'); 
+                  if('speechSynthesis' in window){ 
+                    window.speechSynthesis.cancel(); 
+                    setTimeout(() => { 
+                      const u=new SpeechSynthesisUtterance(m.text); 
+                      u.lang = /[\u3000-\u303f\u3040-\u309f\u30a0-\u30ff\uff00-\uff9f\u4e00-\u9faf\u3400-\u4dbf]/.test(m.text) ? 'ja-JP' : 'en-US'; 
+                      const voices = window.speechSynthesis.getVoices(); 
+                      if(u.lang === 'en-US') {
+                        const maleVoice = voices.find(v => v.lang.startsWith('en') && (v.name.toLowerCase().includes('male') || /alex|daniel|arthur|oliver|james|george|david|tom|fred/i.test(v.name))); 
+                        if(maleVoice) u.voice = maleVoice; 
+                      }
+                      window.speechSynthesis.speak(u); 
+                    }, 50); 
+                  } 
+                }} className="chat-action-link">音声</button>
+                <button onClick={() => handleAction(m.id, 'detail', m.text)} disabled={m.isDetailing} className="chat-action-link" style={{ opacity: m.isDetailing ? 0.7 : 1 }}>{m.isDetailing ? <><IconLoader size={12} style={{marginRight:2}}/> 処理中</> : '詳しく'}</button>
+                <button onClick={() => handleAction(m.id, 'translate', m.text, m.originalText)} disabled={m.isTranslating} className="chat-action-link" style={{ opacity: m.isTranslating ? 0.7 : 1 }}>{m.isTranslating ? <><IconLoader size={12} style={{marginRight:2}}/> 処理中</> : '翻訳'}</button>
+              </div>
+            )}
+
+            {m.detail && !m.isTranslating && !m.isDetailing && (
+              <div className="eb-slide-down" style={{ position: 'relative', marginTop: 8, marginLeft: m.role === 'model' ? 44 : 0, marginRight: m.role === 'user' ? 8 : 0, background: 'rgba(255,255,255,0.02)', padding: '12px 16px', borderRadius: 8, border: '1px solid rgba(255,255,255,0.06)', fontSize: 13, color: '#e2e8f0', lineHeight: 1.6, maxWidth: '100%' }}>
+                <button onClick={() => closeDetail(m.id)} style={{ position: 'absolute', top: 6, right: 6, background: 'transparent', border: 'none', color: 'var(--eb-sub)', cursor: 'pointer', padding: 4 }}><IconX size={14}/></button>
+                <div style={{ paddingRight: 20, whiteSpace: 'pre-wrap' }}>{m.detail}</div>
+              </div>
+            )}
+          </div>
+        ))}
+
+        {loading && !msgs[msgs.length - 1]?.isTranslating && (
+          <div style={{ alignSelf: 'flex-start', display: 'flex', gap: 8 }}>
+            <div style={{ width: 36, height: 36, borderRadius: '50%', background: 'rgba(255,255,255,0.05)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18 }}>{persona.avatar}</div>
+            <div style={{ background: 'rgba(255,255,255,0.06)', padding: '14px 18px', borderRadius: 16, borderTopLeftRadius: 4, display: 'flex', gap: 8, alignItems: 'center', color: 'var(--eb-sub)', fontSize: 13 }}>
+              <IconLoader size={16} style={{ color: 'var(--eb-primary)' }} /> 考え中...
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div style={{ flexShrink: 0, padding: '10px 16px', paddingBottom: 100, background: 'rgba(11, 13, 18, 0.95)', backdropFilter: 'blur(20px)', borderTop: '1px solid rgba(255,255,255,0.05)' }}>
+        <div className="eb-input-wrapper" style={{ padding: '8px 8px 8px 16px' }}>
+          <input type="text" value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => e.key === 'Enter' && !loading && handleSend()} placeholder="メッセージを入力..." disabled={loading} />
+          <button onClick={handleSend} disabled={!input.trim() || loading} style={{ background: input.trim() && !loading ? 'linear-gradient(135deg, #ea580c 0%, #c2410c 100%)' : 'rgba(255,255,255,0.1)', color: input.trim() && !loading ? 'white' : 'rgba(255,255,255,0.3)', border: 'none', borderRadius: 8, padding: '8px 16px', display: 'flex', alignItems: 'center', gap: 6, cursor: input.trim() && !loading ? 'pointer' : 'default', transition: 'all 0.3s', fontWeight: 'bold', fontSize: 12, flexShrink: 0 }}><IconSend size={14} />翻訳して送信</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
+// 7. MAIN APP COMPONENT
+// ─────────────────────────────────────────────
+function MainApp() {
+  const [started, setStarted] = useState(false);
+  const [activeTab, setActiveTab] = useState<'lab' | 'chat'>('lab');
+
+  if (!started) {
+    return (
+      <div className="eb-wrapper" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', position: 'fixed', inset: 0, zIndex: 99999 }}>
+        <style>{globalStyles}</style><Fireflies />
+        <div className="eb-fade-up" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 10 }}>
+          <div className="brain-glow" style={{ width: 80, height: 80, borderRadius: '50%', background: 'var(--eb-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 30 }}>
+            <IconBrain size={44} style={{ color: 'white' }} />
+          </div>
+          <h1 className="font-title splash-glow" style={{ margin: 0, fontSize: 32, color: '#f8fafc', letterSpacing: '0.15em', textAlign: 'center' }}>ENGLISH BRAIN</h1>
+          <button className="eb-splash-btn" style={{ marginTop: 80 }} onClick={() => { audio.init(); audio.sfx('success'); setStarted(true); }}>タップしてスタート</button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="eb-wrapper eb-fade-up">
+      <style>{globalStyles}</style><ToastContainer /><Fireflies />
+      
+      <header style={{ position:'absolute',top:0,left:0,right:0,display:'flex',alignItems:'center',justifyContent:'center',padding:'0 18px',paddingTop:'calc(1rem + env(safe-area-inset-top,0px))',paddingBottom:12,zIndex:50,background:'rgba(11,13,18,0.85)',backdropFilter:'blur(20px)',borderBottom:'1px solid rgba(255,255,255,0.05)' }}>
+        <div style={{ display:'flex',alignItems:'center',gap:10 }}>
+          <div className="brain-glow" style={{ width:24,height:24,borderRadius:'50%',background:'var(--eb-primary)',display:'flex',alignItems:'center',justifyContent:'center' }}><IconBrain size={12} style={{ color:'white' }}/></div>
+          <span className="font-title splash-glow" style={{ fontSize:13,color:'#f8fafc',letterSpacing:'0.1em' }}>ENGLISH BRAIN</span>
+        </div>
+      </header>
+
+      <div style={{ flex: 1, position: 'relative', zIndex: 5, overflow: 'hidden' }}>
+        <div style={{ display: activeTab === 'lab' ? 'block' : 'none', height: '100%' }}><LabTab /></div>
+        <div style={{ display: activeTab === 'chat' ? 'block' : 'none', height: '100%' }}><ChatTab /></div>
+      </div>
+
+      <nav style={{ position: 'absolute', bottom: 20, left: '50%', transform: 'translateX(-50%)', display: 'flex', background: 'rgba(30,41,59,0.95)', backdropFilter: 'blur(20px)', borderRadius: 24, padding: 6, border: '1px solid rgba(255,255,255,0.1)', zIndex: 100, boxShadow: '0 10px 40px rgba(0,0,0,0.6)' }}>
+        {[
+          { id: 'lab', icon: IconSearch, label: '検索' },
+          { id: 'chat', icon: IconChat, label: '英会話' }
+        ].map(tab => {
+          const isActive = activeTab === tab.id;
+          return (
+            <button key={tab.id} onClick={() => { audio.sfx('pop'); setActiveTab(tab.id as any); }} style={{ 
+              display: 'flex', alignItems: 'center', gap: 6, padding: isActive ? '10px 24px' : '10px 18px', borderRadius: 18, cursor: 'pointer', transition: 'all 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275)', 
+              background: isActive ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', color: isActive ? '#f8fafc' : 'rgba(255,255,255,0.3)' 
+            }}>
+              <tab.icon size={20} style={{ color: isActive ? 'var(--eb-primary)' : 'inherit', transition: 'all 0.3s' }} />
+              {isActive && <span className="eb-pop-in" style={{ fontSize: 13, fontWeight: 600 }}>{tab.label}</span>}
+            </button>
+          );
+        })}
+      </nav>
+    </div>
+  );
+}
+
+export default function App() { return <ErrorBoundary><MainApp /></ErrorBoundary>; }
+</html>
